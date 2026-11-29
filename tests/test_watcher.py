@@ -988,3 +988,160 @@ class WatcherTests(unittest.TestCase):
                     process.terminate()
                 process.communicate(timeout=5)
                 subprocess.run(["/usr/bin/pkill", "-f", str(executable)], check=False)
+
+    def test_a_later_workspace_move_restarts_once_without_looping(self):
+        """Moving between workspaces after the post-switch window still syncs, once per workspace."""
+        with tempfile.TemporaryDirectory(
+            prefix="watcher-workspace-probe-test-"
+        ) as directory:
+            root = Path(directory)
+            app, executable = self.fake_claude(root)
+            account = root / "config.json"
+            account.write_text(
+                json.dumps(
+                    {
+                        "lastKnownAccountUuid": str(uuid.uuid4()),
+                        "windowSizeWasSignedIn": True,
+                    }
+                )
+            )
+            leveldb = root / "Local Storage" / "leveldb"
+            leveldb.mkdir(parents=True)
+            marker = leveldb / "000001.log"
+            marker.write_text("initial")
+            mode_file = root / "probe-response.json"
+            first_scope_hash = hashlib.sha256(b"acct/ultra").hexdigest()
+            second_scope_hash = hashlib.sha256(b"acct/team").hexdigest()
+            mode_file.write_text(
+                json.dumps(
+                    {
+                        "state": "restart",
+                        "reason": "workspace-changed",
+                        "restart": True,
+                        "scope_hash": first_scope_hash,
+                    }
+                )
+            )
+            calls = root / "calls"
+            child = root / "child.py"
+            child.write_text(
+                "import json, pathlib, subprocess, sys\n"
+                f"calls = pathlib.Path({str(calls)!r})\n"
+                "if sys.argv[1] == 'restart-check':\n"
+                f" result = subprocess.run(['/usr/bin/pgrep', '-f', {str(executable)!r}], text=True, capture_output=True)\n"
+                " print(json.dumps({'state': 'ready', 'pids': [int(pid) for pid in result.stdout.split()]})); raise SystemExit(0)\n"
+                "with calls.open('a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1] == 'switch':\n"
+                f" subprocess.run(['/usr/bin/open', {str(app)!r}], check=True)\n"
+                " print(json.dumps({'state': 'noop', 'progress': 'finished', 'launch': 'started'}))\n"
+                "elif sys.argv[1] == 'workspace-after-switch':\n"
+                f" print(pathlib.Path({str(mode_file)!r}).read_text())\n"
+                "else:\n"
+                " print(json.dumps({'state': 'waiting', 'reason': 'claude-open', 'progress': 'waiting-for-Claude'}))\n"
+            )
+            subprocess.run(["/usr/bin/open", str(app)], check=True)
+            status = root / "watcher-status.json"
+            receipt_file = root / "account-restart.json"
+            env = dict(
+                os.environ,
+                CLAUDE_SESSION_SYNC_DISABLE_NOTIFICATIONS="1",
+                CLAUDE_SESSION_SYNC_TEST_WORKSPACE_DEBOUNCE_SECONDS="1",
+                CLAUDE_SESSION_SYNC_TEST_WORKSPACE_COOLDOWN_SECONDS="2",
+            )
+            process = subprocess.Popen(
+                [
+                    str(self.binary),
+                    "--claude-executable",
+                    str(executable),
+                    "--status",
+                    str(status),
+                    "--account-file",
+                    str(account),
+                    "--profile",
+                    "Work",
+                    "--",
+                    sys.executable,
+                    str(child),
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+
+            def entries():
+                return (
+                    [json.loads(line) for line in calls.read_text().splitlines()]
+                    if calls.exists()
+                    else []
+                )
+
+            def wait_for(condition, seconds):
+                deadline = time.monotonic() + seconds
+                while time.monotonic() < deadline:
+                    if condition():
+                        return True
+                    time.sleep(0.1)
+                return False
+
+            def switches():
+                return [item for item in entries() if item[0] == "switch"]
+
+            def probes():
+                return [
+                    item
+                    for item in entries()
+                    if item == ["workspace-after-switch", "Work", "--once", "--json"]
+                ]
+
+            try:
+                self.assertTrue(wait_for(lambda: len(entries()) >= 1, 10), "startup")
+                time.sleep(1.5)
+                self.assertEqual([], probes(), "idle database must not probe")
+
+                # Claude writes Local Storage on a workspace switch (no account change).
+                marker.write_text("moved-to-ultra")
+                self.assertTrue(
+                    wait_for(lambda: len(switches()) == 1, 20),
+                    f"workspace move must restart Claude once: {entries()}",
+                )
+                self.assertIn("--after-account-switch", switches()[0])
+                saved_receipt = json.loads(receipt_file.read_text())
+                self.assertEqual(first_scope_hash, saved_receipt.get("workspace_hash"))
+
+                # Another Local Storage write with the same scope_hash must not loop.
+                time.sleep(2.5)
+                before_probes = len(probes())
+                marker.write_text("still-ultra")
+                self.assertTrue(
+                    wait_for(lambda: len(probes()) > before_probes, 10),
+                    "second probe should run after cooldown",
+                )
+                time.sleep(2)
+                self.assertEqual(1, len(switches()), "same workspace must never loop")
+
+                # Moving to another workspace with a new scope_hash restarts once more.
+                mode_file.write_text(
+                    json.dumps(
+                        {
+                            "state": "restart",
+                            "reason": "workspace-changed",
+                            "restart": True,
+                            "scope_hash": second_scope_hash,
+                        }
+                    )
+                )
+                time.sleep(2.5)
+                marker.write_text("moved-to-team")
+                self.assertTrue(
+                    wait_for(lambda: len(switches()) == 2, 20),
+                    f"moving to another workspace must sync too: {entries()}",
+                )
+                self.assertEqual(
+                    second_scope_hash,
+                    json.loads(receipt_file.read_text()).get("workspace_hash"),
+                )
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                process.communicate(timeout=5)
+                subprocess.run(["/usr/bin/pkill", "-f", str(executable)], check=False)

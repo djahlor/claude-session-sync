@@ -573,7 +573,7 @@ class WorkspaceAfterSwitchCommandTests(SidebarCommandFixture):
         self.records = moved(OLD)
         self.main.write_text(json.dumps({"version": 1, "main_scope": B_FIRST}))
 
-    def check(self, **dependencies):
+    def check(self, *extra_args, **dependencies):
         options = {
             "layout_factory": lambda config: LayoutSynchronizer(
                 config, helper=self.helper, process_probe=lambda: ()
@@ -583,7 +583,7 @@ class WorkspaceAfterSwitchCommandTests(SidebarCommandFixture):
         options.update(dependencies)
         with patch("claude_session_sync.layout.LevelDatabase", self.fake_database()):
             code, out, errors = self.cli(
-                "workspace-after-switch", "Work", "--json", **options
+                "workspace-after-switch", "Work", *extra_args, "--json", **options
             )
         self.assertEqual(0, code, errors)
         return json.loads(out)
@@ -591,7 +591,7 @@ class WorkspaceAfterSwitchCommandTests(SidebarCommandFixture):
     def timed(self, on_sleep=lambda _seconds: None):
         return self.timed_with(on_sleep)
 
-    def timed_with(self, on_sleep=lambda _seconds: None, **dependencies):
+    def timed_with(self, on_sleep=lambda _seconds: None, *extra_args, **dependencies):
         now = [0.0]
         waits = []
 
@@ -600,16 +600,30 @@ class WorkspaceAfterSwitchCommandTests(SidebarCommandFixture):
             waits.append(seconds)
             on_sleep(seconds)
 
-        payload = self.check(clock=lambda: now[0], sleeper=sleeper, **dependencies)
+        payload = self.check(
+            *extra_args, clock=lambda: now[0], sleeper=sleeper, **dependencies
+        )
         return payload, waits
+
+    def expected_scope_hash(self, scope):
+        import hashlib
+
+        return hashlib.sha256(scope.lower().encode("utf-8")).hexdigest()
 
     def test_a_move_to_a_workspace_with_other_groups_restarts(self):
         payload, waits = self.timed()
 
         self.assertEqual(
-            {"state": "restart", "reason": "workspace-changed", "restart": True},
+            {
+                "state": "restart",
+                "reason": "workspace-changed",
+                "restart": True,
+                "scope_hash": self.expected_scope_hash(B_SCOPE),
+            },
             payload,
         )
+        self.assertNotIn(B_ACCOUNT, json.dumps(payload))
+        self.assertNotIn(B_ORG, json.dumps(payload))
         self.assertEqual([GROUPS_CONFIRM_SECONDS], waits)
         # The check writes nothing: the restart's own sync moves the main scope.
         self.assertEqual(B_FIRST, self.main_scope())
@@ -786,6 +800,91 @@ class WorkspaceAfterSwitchCommandTests(SidebarCommandFixture):
                 "state": "restart",
                 "reason": "account-folder-outside-sync",
                 "restart": True,
+                "scope_hash": self.expected_scope_hash(B_SCOPE),
+            },
+            payload,
+        )
+        self.assertEqual([GROUPS_CONFIRM_SECONDS], waits)
+
+    def test_once_returns_immediately_when_still_in_the_main_workspace(self):
+        self.records = moved(OLD, org=A_ORG, active=B_FIRST)
+
+        payload, waits = self.timed_with(lambda _seconds: None, "--once")
+
+        self.assertEqual(
+            {"state": "no-restart", "reason": "same-workspace", "restart": False},
+            payload,
+        )
+        self.assertEqual([], waits)
+
+    def test_once_detects_a_later_workspace_move_and_confirms(self):
+        payload, waits = self.timed_with(lambda _seconds: None, "--once")
+
+        self.assertEqual(
+            {
+                "state": "restart",
+                "reason": "workspace-changed",
+                "restart": True,
+                "scope_hash": self.expected_scope_hash(B_SCOPE),
+            },
+            payload,
+        )
+        self.assertEqual([GROUPS_CONFIRM_SECONDS], waits)
+        self.assertEqual(B_FIRST, self.main_scope())
+
+    def test_once_ignores_an_unconfirmed_workspace_move(self):
+        def on_sleep(seconds):
+            if seconds == GROUPS_CONFIRM_SECONDS:
+                self.records = moved(OLD, org=A_ORG, active=B_FIRST)
+
+        payload, waits = self.timed_with(on_sleep, "--once")
+
+        self.assertEqual(
+            {"state": "no-restart", "reason": "same-workspace", "restart": False},
+            payload,
+        )
+        self.assertEqual([GROUPS_CONFIRM_SECONDS], waits)
+
+    def test_once_follows_a_workspace_with_the_same_groups(self):
+        self.records = moved(MAIN)
+
+        payload, waits = self.timed_with(lambda _seconds: None, "--once")
+
+        self.assertEqual(
+            {"state": "no-restart", "reason": "same-groups", "restart": False},
+            payload,
+        )
+        self.assertEqual([GROUPS_CONFIRM_SECONDS], waits)
+        self.assertEqual(B_SCOPE, self.main_scope())
+
+    def test_once_returns_claude_closed_without_waiting(self):
+        self.running = False
+
+        payload, waits = self.timed_with(lambda _seconds: None, "--once")
+
+        self.assertEqual(
+            {"state": "no-restart", "reason": "claude-closed", "restart": False},
+            payload,
+        )
+        self.assertEqual([], waits)
+        self.assertEqual(0, self.reads)
+
+    def test_once_detects_an_unenrolled_workspace_folder(self):
+        self.records = moved(MAIN)
+        self.main.write_text(json.dumps({"version": 1, "main_scope": B_SCOPE}))
+
+        payload, waits = self.timed_with(
+            lambda _seconds: None,
+            "--once",
+            planner_factory=self.joining(f"Work/{B_ACCOUNT}/{B_ORG}"),
+        )
+
+        self.assertEqual(
+            {
+                "state": "restart",
+                "reason": "account-folder-outside-sync",
+                "restart": True,
+                "scope_hash": self.expected_scope_hash(B_SCOPE),
             },
             payload,
         )

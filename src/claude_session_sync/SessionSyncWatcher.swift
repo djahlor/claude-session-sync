@@ -17,6 +17,9 @@ private struct RestartReceipt: Codable {
   var retryNotBefore: Double?
   // True from an account switch until its one workspace check has started.
   var workspaceCheck: Bool?
+  // SHA-256 of the last workspace scope a workspace check asked to restart
+  // for, so a failed or unsettled restart never loops on the same workspace.
+  var workspaceHash: String?
 
   private enum CodingKeys: String, CodingKey {
     case accountHash = "account_hash"
@@ -25,6 +28,7 @@ private struct RestartReceipt: Codable {
     case preflightAttempts = "preflight_attempts"
     case retryNotBefore = "retry_not_before"
     case workspaceCheck = "workspace_check"
+    case workspaceHash = "workspace_hash"
   }
 }
 
@@ -78,6 +82,22 @@ private enum BrowserLoginSchedule {
   static let firstSnapshot: TimeInterval = 60
   static let afterImport: TimeInterval = 5
   static let every: TimeInterval = 900
+}
+
+private enum WorkspaceProbeSchedule {
+  static let afterChange: TimeInterval = 5
+  static let cooldown: TimeInterval = 30
+  static var debounceLimit: TimeInterval {
+    testSeconds("CLAUDE_SESSION_SYNC_TEST_WORKSPACE_DEBOUNCE_SECONDS", max: cooldown) ?? afterChange
+  }
+  static var cooldownLimit: TimeInterval {
+    testSeconds("CLAUDE_SESSION_SYNC_TEST_WORKSPACE_COOLDOWN_SECONDS", max: cooldown) ?? cooldown
+  }
+  private static func testSeconds(_ name: String, max limit: TimeInterval) -> TimeInterval? {
+    guard let text = ProcessInfo.processInfo.environment[name], let value = Double(text),
+      value > 0, value < limit else { return nil }
+    return value
+  }
 }
 
 private final class ProcessCompletion {
@@ -231,6 +251,12 @@ private final class SessionSyncWatcher: NSObject {
   // the new account. Saved with the receipt, so a relaunched helper neither
   // loses the check nor runs it twice.
   private var workspaceCheckPending = false
+  private var workspaceCheckRunning = false
+  private var attemptedWorkspaceHash: String?
+  private let sidebarDatabaseURL: URL?
+  private var sidebarDatabaseStamp: Date?
+  private var workspaceProbeDue: Date?
+  private var nextWorkspaceProbe = Date.distantPast
   private var statusItem: NSStatusItem?
   private let notice = StatusNotice()
   // Present when the status window is turned off in the Sync menu.
@@ -258,7 +284,10 @@ private final class SessionSyncWatcher: NSObject {
     self.switchGuardURL = directory.appendingPathComponent("switch-guard")
     self.noticeOffURL = directory.appendingPathComponent("status-window-off")
     self.importsURL = accountURL?.deletingLastPathComponent().appendingPathComponent("chrome-import-sites.json")
+    self.sidebarDatabaseURL = accountURL?.deletingLastPathComponent()
+      .appendingPathComponent("Local Storage").appendingPathComponent("leveldb")
     super.init()
+    self.sidebarDatabaseStamp = self.sidebarStamp()
     if accountURL != nil {
       do {
         if FileManager.default.fileExists(atPath: restartURL.path) {
@@ -268,6 +297,11 @@ private final class SessionSyncWatcher: NSObject {
           guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }),
             ["ready", "finished", "checking", "quitting", "syncing", "needs-attention"].contains(phase)
           else { throw CocoaError(.fileReadCorruptFile) }
+          if let workspace = saved.workspaceHash {
+            guard workspace.count == 64, workspace.allSatisfy({ $0.isHexDigit })
+            else { throw CocoaError(.fileReadCorruptFile) }
+            attemptedWorkspaceHash = workspace
+          }
           accountHash = hash
           workspaceCheckPending = saved.workspaceCheck == true
           if phase == "checking" {
@@ -342,6 +376,7 @@ private final class SessionSyncWatcher: NSObject {
     if FileManager.default.fileExists(atPath: restartURL.path) { _ = try privateData(restartURL) }
     var receipt = RestartReceipt(accountHash: hash, phase: restartPhase)
     if workspaceCheckPending { receipt.workspaceCheck = true }
+    if let workspaceHash = attemptedWorkspaceHash { receipt.workspaceHash = workspaceHash }
     let data = try JSONEncoder().encode(receipt)
     try data.write(to: restartURL, options: [.atomic])
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: restartURL.path)
@@ -421,6 +456,7 @@ private final class SessionSyncWatcher: NSObject {
       return
     }
     scheduleBrowserLoginSnapshot()
+    scheduleWorkspaceProbe()
     checkSignedOut()
     checkAccount()
   }
@@ -553,6 +589,7 @@ private final class SessionSyncWatcher: NSObject {
     candidateSince = nil
     reopenRetries = 0
     workspaceCheckPending = true
+    attemptedWorkspaceHash = nil
     if restartPhase != "needs-attention" { restartPhase = "ready" }
     let signedOut = signedOutResult
     signedOutResult = nil
@@ -596,24 +633,76 @@ private final class SessionSyncWatcher: NSObject {
     startWorkspaceCheck()
   }
 
+  // Latest modification time of Claude's Local Storage directory and files.
+  // Cheap to stat on every tick; only a change schedules a single-shot check.
+  private func sidebarStamp() -> Date? {
+    guard let url = sidebarDatabaseURL else { return nil }
+    var latest = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    guard let entries = try? FileManager.default.contentsOfDirectory(
+      at: url, includingPropertiesForKeys: [.contentModificationDateKey], options: [])
+    else { return latest }
+    for entry in entries {
+      if let date = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
+        if latest == nil || date > latest! { latest = date }
+      }
+    }
+    return latest
+  }
+
+  // Watch for a later move between workspaces of the same account (for example
+  // from a Team workspace to a personal plan) after the post-switch window.
+  private func scheduleWorkspaceProbe() {
+    guard profile != nil, sidebarDatabaseURL != nil else { return }
+    let now = Date()
+    let stamp = sidebarStamp()
+    if stamp != sidebarDatabaseStamp {
+      if stamp != nil {
+        let target = max(now.addingTimeInterval(WorkspaceProbeSchedule.debounceLimit), nextWorkspaceProbe)
+        if workspaceProbeDue == nil || target < workspaceProbeDue! {
+          workspaceProbeDue = target
+        }
+      }
+      sidebarDatabaseStamp = stamp
+    }
+    guard let due = workspaceProbeDue, now >= due, now >= nextWorkspaceProbe,
+      signedIn != false, !running, !restartRequested, !groupsChecking,
+      !workspaceCheckRunning, !workspaceCheckPending,
+      restartPhase != "needs-attention"
+    else { return }
+    workspaceProbeDue = nil
+    nextWorkspaceProbe = now.addingTimeInterval(WorkspaceProbeSchedule.cooldownLimit)
+    runWorkspaceCheck(once: true)
+  }
+
   // An account can belong to several workspaces. Claude opens one at the
   // sign-in and can move to another seconds later, by itself or by a click,
   // while the switch's copy went to the first. One check per switch watches
   // for that move. Only a certain answer restarts Claude again, because a
   // restart ends every open chat.
   private func startWorkspaceCheck() {
-    guard workspaceCheckPending, let profile = profile else { return }
+    guard workspaceCheckPending, !workspaceCheckRunning, let profile = profile else { return }
     // Saved before the check starts, so a helper relaunched meanwhile never
     // runs a second one for the same switch.
     workspaceCheckPending = false
     do { try saveRestartState() } catch { return }
+    runWorkspaceCheck(once: false)
+  }
+
+  private func runWorkspaceCheck(once: Bool) {
+    guard !workspaceCheckRunning, let profile = profile else { return }
+    workspaceProbeDue = nil
+    nextWorkspaceProbe = Date().addingTimeInterval(WorkspaceProbeSchedule.cooldownLimit)
     let output = Pipe()
-    guard let task = cliProcess(["workspace-after-switch", profile, "--json"], output: output)
+    var arguments = ["workspace-after-switch", profile]
+    if once { arguments.append("--once") }
+    arguments.append("--json")
+    guard let task = cliProcess(arguments, output: output)
     else { return }
+    workspaceCheckRunning = true
     let account = accountHash
     let completion = ProcessCompletion { [weak self] exitStatus, data in
       self?.queue.async {
-        self?.finishWorkspaceCheck(exitStatus: exitStatus, output: data, account: account)
+        self?.finishWorkspaceCheck(exitStatus: exitStatus, output: data, account: account, once: once)
       }
     }
     task.terminationHandler = { process in
@@ -625,21 +714,37 @@ private final class SessionSyncWatcher: NSObject {
     } catch {
       task.terminationHandler = nil
       completion.cancel()
+      workspaceCheckRunning = false
     }
   }
 
-  private func finishWorkspaceCheck(exitStatus: Int32, output: Data, account: String?) {
+  private func finishWorkspaceCheck(exitStatus: Int32, output: Data, account: String?, once: Bool) {
+    workspaceCheckRunning = false
     let result = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any]
+    let reason = result?["reason"] as? String ?? ""
+    let scopeHash = (result?["scope_hash"] as? String).flatMap {
+      $0.count == 64 && $0.allSatisfy({ $0.isHexDigit }) ? $0 : nil
+    }
+    if exitStatus == 0, reason == "same-groups", attemptedWorkspaceHash != nil {
+      attemptedWorkspaceHash = nil
+      try? saveRestartState()
+    }
     let messages = [
       "workspace-changed": "Claude opened another workspace. Restarting once more for your groups.",
       "account-folder-outside-sync":
         "This account's chats are not here yet. Restarting once more to bring them.",
     ]
     guard exitStatus == 0, result?["restart"] as? Bool == true,
-      let message = messages[result?["reason"] as? String ?? ""],
+      let message = messages[reason],
       let checked = account, checked == accountHash, readAccountHash() == checked,
       !restartRequested, !groupsChecking
     else { return }
+    if once && scopeHash == nil { return }
+    if let hash = scopeHash {
+      if hash == attemptedWorkspaceHash { return }
+      attemptedWorkspaceHash = hash
+      do { try saveRestartState() } catch { return }
+    }
     showStatus(message, banner: true)
     requestRestart(mode: "after-account-switch")
   }
@@ -990,6 +1095,7 @@ private final class SessionSyncWatcher: NSObject {
     if exitStatus == 0 && progress == "finished" {
       restartPhase = "finished"
       if restarting, let hash = readAccountHash() { accountHash = hash }
+      if !restarting { attemptedWorkspaceHash = nil }
       do { try saveRestartState() } catch {
         restartFailed("Sync finished, but its account-switch receipt could not be saved.")
         return

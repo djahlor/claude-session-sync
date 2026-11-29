@@ -540,6 +540,29 @@ class LayoutSynchronizer:
             return None
         return scope, main_scope
 
+    def workspace_snapshot(
+        self, account: str, data_root: Path
+    ) -> tuple[str | None, str | None, tuple[str, str] | None]:
+        """Read one disposable sidebar copy for the live workspace check.
+
+        Returns (moved_scope, signed_in_scope, same_groups_pair).
+        """
+        with self._database_copy(data_root) as database:
+            records = {
+                key: database.get_optional(key)
+                for key in (DFRAME_STORE_KEY, *SYNC_METADATA_KEYS, SYNC_ORG_KEY)
+            }
+        main_scope = _decode_main_scope(_snapshot_bytes(self._main_scope_path()))
+        moved = workspace_after_switch(records, account, main_scope)
+        scope = settled_scope(records)
+        same_scope = workspace_with_same_groups(records, account, main_scope)
+        same_pair = (
+            (same_scope, main_scope)
+            if same_scope is not None and main_scope is not None
+            else None
+        )
+        return moved, scope, same_pair
+
     def follow_signed_in_account(self, scope: str, main_scope: str) -> None:
         """Make the signed-in account the main one, as a switch's sync would.
 
