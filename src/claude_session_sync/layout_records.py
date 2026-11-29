@@ -391,6 +391,7 @@ def plan_account_copy(
         return AccountCopyPlan(main_scope, reason="signed-in-account-not-confirmed")
     if quarantined:
         return AccountCopyPlan(main_scope, reason="claude-settings-sync-quarantined")
+    same_account_workspace = _same_account_other_workspace(main_scope, active)
     if upload_flag is not None:
         scoped = b"\x01" + active.encode("utf-8")
         if upload_flag in (scoped, scoped + b"|migrate"):
@@ -398,7 +399,7 @@ def plan_account_copy(
             return AccountCopyPlan(active, reason="signed-in-edit-pending")
         if not (
             after_account_switch
-            and _same_account_other_workspace(main_scope, active)
+            and same_account_workspace
             and upload_flag == b"\x01" + str(main_scope).encode("utf-8")
         ):
             return AccountCopyPlan(main_scope, reason="another-upload-pending")
@@ -411,7 +412,7 @@ def plan_account_copy(
         return AccountCopyPlan(active)
     elif main_scope == active:
         return AccountCopyPlan(active)
-    elif after_account_switch:
+    elif after_account_switch or same_account_workspace:
         source = main_scope
     else:
         return AccountCopyPlan(

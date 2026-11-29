@@ -417,9 +417,11 @@ reports `state: per-account`:
   (`claude-settings-sync-quarantined`), another account's upload waits
   (`another-upload-pending`), the signed-in slot is not loaded yet
   (`signed-in-sidebar-not-loaded`), the main slot has no sections
-  (`main-account-has-no-groups`), or the account changed without the switch
-  restart (`account-changed-without-switch-restart`). A signed-in account with
-  its own upload waiting (`signed-in-edit-pending`) becomes the main one.
+  (`main-account-has-no-groups`), or a different account signed in without the
+  switch restart (`account-changed-without-switch-restart`). Moving between
+  workspaces of the same account copies from the main scope even on a manual
+  quit or `restart-claude`, unless the signed-in workspace has its own upload
+  waiting (`signed-in-edit-pending`), which becomes the main one.
 - Writes use their own journal, `layout-account-runs`. Older `layout-runs`
   journals stay on disk unchanged and no longer count as pending recovery.
 
@@ -703,18 +705,26 @@ So after every switch, restarted or not, the watcher runs
   in that workspace would otherwise stay behind.
 - The check is owed once per switch. The watcher saves that in its restart
   receipt (`workspace_check`) and clears it before the check starts, so a
-  helper restarted meanwhile neither loses the check nor runs it twice, and a
-  switch gets at most one extra restart.
+  relaunched helper neither loses the check nor runs it twice.
+- After the post-switch window, the watcher also watches the modification time
+  of Claude's `Local Storage/leveldb` folder while Claude runs and runs
+  `workspace-after-switch <profile> --once --json` (debounced 5 seconds,
+  cooldown 30 seconds) when it changes. That catches later moves between
+  workspaces of any account (such as Team to a personal plan) without polling
+  when idle. Each workspace restart records the SHA-256 `workspace_hash` of
+  the target scope in `account-restart.json` before quitting Claude, so a
+  failed or unsettled restart never loops on the same workspace. A
+  `same-groups` move or a clean manual quit sync clears that hash so later
+  moves back to that workspace still sync.
 
-At that second sync Claude's upload flag can still name the first workspace,
-when Claude moved before it uploaded the first copy. A flag that names the
-main scope, in another workspace of the signed-in account, is the switch's own
-copy and does not block the next one. Any other waiting upload still does
+At a switch sync Claude's upload flag can still name the first workspace, when
+Claude moved before it uploaded the first copy. A flag that names the main
+scope, in another workspace of the signed-in account, is the switch's own copy
+and does not block the next one. Any other waiting upload still does
 (`another-upload-pending`).
 
-Limits: the groups also reach the workspace Claude opened first, as before. A
-move later than the time limit is not followed; the next switch into the
-account copies the groups again.
+Limits: the groups still reach the workspace Claude opened first before moving
+to the workspace you switch into.
 
 A sync with nothing to do read 46,000 chat files in 9 to 14 seconds on a busy
 Mac, and the last five sign-ins on the development Mac came 14 to 37 seconds

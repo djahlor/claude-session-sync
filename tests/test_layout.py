@@ -2545,6 +2545,37 @@ class PerAccountCopyTests(unittest.TestCase):
             self.assertEqual("account-changed-without-switch-restart", receipt.reason)
             self.assertEqual("a/w", json.loads(main.read_text())["main_scope"])
 
+    def test_same_account_workspace_change_copies_on_manual_quit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, synchronizer, data, writes, fake = self.fixture(
+                Path(directory),
+                active="b/w2",
+                slots={"b/w1": self.MAIN, "b/w2": self.OLD},
+            )
+            main = self.main_file(config, "b/w1")
+            with patch("claude_session_sync.layout.LevelDatabase", fake):
+                receipt = synchronizer.sync()
+            state = decoded(data[DFRAME_STORE_KEY])["state"]
+            self.assertEqual(self.MAIN, state["codeSidebarByScope"]["b/w2"])
+            self.assertEqual(b"\x01b/w2", data[layout_module.GROUP_UPLOAD_KEY])
+            self.assertEqual("claude-uploads-copy-on-next-start", receipt.reason)
+            self.assertEqual("b/w2", json.loads(main.read_text())["main_scope"])
+
+    def test_same_account_workspace_change_keeps_pending_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, synchronizer, data, writes, fake = self.fixture(
+                Path(directory),
+                active="b/w2",
+                slots={"b/w1": self.MAIN, "b/w2": self.OLD},
+                flag=b"\x01b/w2",
+            )
+            main = self.main_file(config, "b/w1")
+            with patch("claude_session_sync.layout.LevelDatabase", fake):
+                receipt = synchronizer.sync()
+            self.assertEqual([], writes)
+            self.assertEqual("signed-in-edit-pending", receipt.reason)
+            self.assertEqual("b/w2", json.loads(main.read_text())["main_scope"])
+
     def test_requested_account_is_copied_without_a_switch(self):
         with tempfile.TemporaryDirectory() as directory:
             config, synchronizer, data, writes, fake = self.fixture(Path(directory))

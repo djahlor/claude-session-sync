@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import math
 import os
 import sqlite3
@@ -331,9 +332,14 @@ def _parser() -> argparse.ArgumentParser:
     signed_in_groups.add_argument("--json", action="store_true", dest="as_json")
     workspace_after_switch = commands.add_parser(
         "workspace-after-switch",
-        help="after a switch, check whether Claude moved to a workspace without the groups",
+        help="check whether Claude moved to a workspace without the groups or chats",
     )
     workspace_after_switch.add_argument("profile")
+    workspace_after_switch.add_argument(
+        "--once",
+        action="store_true",
+        help="check the current workspace once instead of waiting after a switch",
+    )
     workspace_after_switch.add_argument("--json", action="store_true", dest="as_json")
     switch.add_argument("--no-launch", action="store_true")
     switch_layout = switch.add_mutually_exclusive_group()
@@ -1021,19 +1027,21 @@ def _run_workspace_after_switch(
     dependencies: CliDependencies,
     output: TextIO,
 ) -> int:
-    """Whether the account just signed in to still lacks its groups or its chats.
+    """Whether the signed-in account still lacks its groups or its chats.
 
     An account can belong to several workspaces. The switch copies the groups
     into the one Claude opened first. When Claude then moves to another one,
-    that one still shows its old groups. And an account whose chat folder is
-    not part of sync yet, as at its first login on this Mac, opens with only
-    the chats that folder already held. This watches for both for a short
-    time after the switch and asks for one more restart only when it is
-    certain. Everything unclear keeps Claude open, because a restart ends
-    every open chat. When the workspace Claude moved to already shows the
-    same groups, nothing is copied and the main scope follows Claude there,
-    so groups changed in it travel at the next switch. Reads only disposable
-    copies of Claude's database, and writes nothing but that main scope.
+    either seconds after the switch or later during the session, that one still
+    shows its old groups. And an account whose chat folder is not part of sync
+    yet, as at its first login on this Mac, opens with only the chats that
+    folder already held. This watches for both after a switch, or checks once
+    with ``--once`` when Claude's sidebar store changes, and asks for a restart
+    only when it is certain. Everything unclear keeps Claude open, because a
+    restart ends every open chat. When the workspace Claude moved to already
+    shows the same groups, nothing is copied and the main scope follows Claude
+    there, so groups changed in it travel at the next switch. Reads only
+    disposable copies of Claude's database, and writes nothing but that main
+    scope.
     """
 
     from .chat_state import StateUnusable
@@ -1047,11 +1055,20 @@ def _run_workspace_after_switch(
     from .logins import last_known_account, signed_in
 
     profile = _find_profile(config, arguments.profile)
+    once = bool(getattr(arguments, "once", False))
     started = dependencies.clock()
 
-    def report(reason: str, *, restart: bool = False) -> int:
+    def report(reason: str, *, restart: bool = False, scope: str | None = None) -> int:
         state = "restart" if restart else "no-restart"
-        payload = {"state": state, "reason": reason, "restart": restart}
+        payload: dict[str, Any] = {
+            "state": state,
+            "reason": reason,
+            "restart": restart,
+        }
+        if scope is not None:
+            payload["scope_hash"] = hashlib.sha256(
+                scope.lower().encode("utf-8")
+            ).hexdigest()
         _write(payload, as_json=arguments.as_json, stream=output)
         return 0
 
@@ -1072,9 +1089,8 @@ def _run_workspace_after_switch(
     # The workspace with the same groups, its main scope, and when it was first seen.
     same: list[tuple[tuple[str, str], float]] = []
 
-    def follow() -> None:
+    def follow(found: tuple[str, str] | None) -> None:
         """Make a workspace that shows the same groups the main scope, once it held."""
-        found = layout.workspace_with_same_groups(account)
         if found is None or (same and same[0][0] != found):
             same.clear()
         if found is None:
@@ -1104,10 +1120,10 @@ def _run_workspace_after_switch(
             joining[scope] = key in {found.lower() for found in keys}
         return joining[scope]
 
-    def check() -> tuple[str, str] | None:
+    def read_state() -> tuple[str | None, str | None, tuple[str, str] | None] | None:
         if not _running_processes(config, dependencies):
             # Just reopened by the switch, Claude may not be listed yet.
-            if dependencies.clock() - started >= WORKSPACE_LAUNCH_SECONDS:
+            if once or dependencies.clock() - started >= WORKSPACE_LAUNCH_SECONDS:
                 stopped.append("claude-closed")
             return None
         if (
@@ -1117,13 +1133,18 @@ def _run_workspace_after_switch(
             stopped.append("account-changed")
             return None
         try:
-            moved = layout.workspace_after_switch(account) if groups else None
-            if moved is not None:
-                return "workspace-changed", moved
-            scope = layout.signed_in_scope(profile.data_root)
+            return layout.workspace_snapshot(account, profile.data_root)
         except (LayoutError, OSError, subprocess.SubprocessError):
             # A torn copy or a slow helper proves nothing. The next read may.
             return None
+
+    def check() -> tuple[str, str] | None:
+        snapshot = read_state()
+        if snapshot is None:
+            return None
+        moved, scope, same_pair = snapshot
+        if groups and moved is not None:
+            return "workspace-changed", moved
         if (
             scope is not None
             and scope.partition("/")[0].lower() == account
@@ -1131,17 +1152,33 @@ def _run_workspace_after_switch(
         ):
             return "account-folder-outside-sync", scope
         if groups:
-            try:
-                follow()
-            except (LayoutError, OSError, subprocess.SubprocessError):
-                pass
+            if once:
+                if same_pair is not None:
+                    dependencies.sleeper(GROUPS_CONFIRM_SECONDS)
+                    confirm = read_state()
+                    if confirm is not None and confirm[2] == same_pair:
+                        try:
+                            layout.follow_signed_in_account(*same_pair)
+                        except LayoutBusyError:
+                            return None
+                        stopped.append("same-groups")
+            else:
+                follow(same_pair)
         return None
+
+    if once:
+        found = check()
+        if found is not None:
+            dependencies.sleeper(GROUPS_CONFIRM_SECONDS)
+            if check() == found:
+                return report(found[0], restart=True, scope=found[1])
+        return report(stopped[0] if stopped else "same-workspace")
 
     found = wait_for_workspace(
         check, lambda: bool(stopped), dependencies.clock, dependencies.sleeper
     )
     if found is not None:
-        return report(found[0], restart=True)
+        return report(found[0], restart=True, scope=found[1])
     return report(stopped[0] if stopped else "same-workspace")
 
 
