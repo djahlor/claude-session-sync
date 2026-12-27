@@ -3,12 +3,15 @@
 import json
 import os
 import time
+import tracemalloc
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from test_chat_sync import A_ACCOUNT, A_ORG, B_ACCOUNT, B_ORG, ChatSyncFixture, X, Y
 
+from claude_session_sync import archive
 from claude_session_sync.archive import (
     LEDGER_FILENAME,
     ArchiveCopy,
@@ -16,15 +19,20 @@ from claude_session_sync.archive import (
     decide,
     encode_record,
     head_flag,
+    spread_archive_state,
 )
 from claude_session_sync.chat_state import load_state, state_path
-from claude_session_sync.chat_sync import plan_chat_sync
+from claude_session_sync.chat_sync import plan_chat_sync, run_chat_sync
+from claude_session_sync.config import ApprovedTarget
 from claude_session_sync.fingerprint import fingerprint
+from claude_session_sync.transaction import RevalidationError, TransactionEngine
+
+C_ACCOUNT = "cccccccc-0000-4000-8000-000000000003"
 
 
 def copy(folder, archived, saved_ms, known=None, **fields):
     record = {"sessionId": "local_" + X, "isArchived": archived, **fields}
-    return ArchiveCopy(folder, Path(folder), b"", record, saved_ms, known)
+    return ArchiveCopy.of(folder, Path(folder), record, saved_ms, known)
 
 
 class DecideTests(unittest.TestCase):
@@ -79,6 +87,16 @@ class DecideTests(unittest.TestCase):
         winner = decide([copy("a", True, 500), copy("b", False, 400, resumedAt=800)])
 
         self.assertEqual(winner.folder, "b")
+
+    def test_an_archived_copy_is_judged_by_its_save_never_its_use(self):
+        winner = decide(
+            [
+                copy("a", True, 500, lastActivityAt=float("inf")),
+                copy("b", False, 400, lastActivityAt=100),
+            ]
+        )
+
+        self.assertEqual(winner.folder, "a")
 
     def test_an_archive_and_an_unarchive_at_the_same_moment_are_left_alone(self):
         self.assertIsNone(
@@ -257,6 +275,138 @@ class ArchiveSyncTests(ChatSyncFixture):
 
         self.assertIsNone(run.archive)
         self.assertIs(self.read(self.b, X)["isArchived"], False)
+
+    def test_memory_does_not_grow_with_the_chats_that_disagree(self):
+        # On 26-12-2026 1,662 chats disagreed across 27 folders. Holding every
+        # copy until the write took 44 GB, so only one chat may be in memory.
+        turns = [{"role": "user", "text": f"turn {n}"} for n in range(3000)]
+        written = [0]
+
+        def peak(count, step, disagree):
+            for n in range(written[0], written[0] + count):
+                session_id = f"{n:08d}-3333-4333-8333-333333333333"
+                # A winner's archive fields are copied too, whatever they hold.
+                self.write(
+                    self.a,
+                    session_id,
+                    isArchived=True,
+                    keptDirtyWorktree=True,
+                    keptDirtyAt=turns,
+                    turns=turns,
+                )
+                self.write(self.b, session_id, isArchived=False, turns=turns)
+            written[0] += count
+            tracemalloc.start()
+            try:
+                run = step()
+                highest = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(run.archive.archived, disagree)
+            return highest
+
+        record = json.dumps({"turns": turns})
+        tracemalloc.start()
+        try:
+            json.loads(record)
+            one_copy = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        def preview():
+            return plan_chat_sync(self.config, self.planner())
+
+        # A sync settles its chats; a preview leaves them for the next one.
+        fewer, more = peak(20, self.sync, 20), peak(60, self.sync, 60)
+        self.assertLess(more - fewer, 2 * one_copy)
+        fewer, more = peak(20, preview, 20), peak(40, preview, 60)
+        self.assertLess(more - fewer, 2 * one_copy)
+
+    def sync_meddling(self, before_write):
+        """Sync, calling before_write(plan) just before the archive pass writes."""
+
+        engine = TransactionEngine(
+            self.config.state_dir, process_probe=lambda: self.running
+        )
+        apply = engine.apply
+        first = [True]
+
+        def meddled(plan):
+            if first[0]:
+                first[0] = False
+                before_write(plan)
+            return apply(plan)
+
+        engine.apply = meddled
+        return run_chat_sync(self.config, self.planner(), engine)
+
+    def third_folder(self):
+        folder = self.folder(C_ACCOUNT, A_ORG)
+        self.config = replace(
+            self.config,
+            approved_targets=self.config.approved_targets
+            + (ApprovedTarget("Work", C_ACCOUNT, A_ORG),),
+        )
+        return folder
+
+    def test_a_copy_saved_before_the_write_stops_the_pass_unwritten(self):
+        c = self.third_folder()
+        self.write(self.a, X, title="one", isArchived=True)
+        self.write(self.b, X, title="two", isArchived=False)
+        self.write(c, X, title="three", isArchived=False)
+        stages = self.config.state_dir / "archive-stage"
+
+        def save_c(plan):
+            self.assertEqual(len(plan.operations), 2)
+            self.write(c, X, title="saved meanwhile", isArchived=False)
+
+        with self.assertRaises(RevalidationError):
+            self.sync_meddling(save_c)
+
+        self.assertIs(self.read(self.b, X)["isArchived"], False)
+        self.assertEqual(self.read(c, X)["title"], "saved meanwhile")
+        self.assertFalse(stages.exists() and any(stages.iterdir()))
+
+    def test_a_copy_that_already_holds_the_change_is_left_and_the_rest_written(self):
+        c = self.third_folder()
+        self.write(self.a, X, title="one", isArchived=True)
+        self.write(self.b, X, title="two", isArchived=False)
+        self.write(c, X, title="three", isArchived=False)
+
+        def archive_c_first(plan):
+            for operation in plan.operations:
+                if operation.destination == c / f"local_{X}.json":
+                    staged = Path(operation.source).read_bytes()
+                    (c / f"local_{X}.json").write_bytes(staged)
+
+        run = self.sync_meddling(archive_c_first)
+
+        self.assertEqual(run.archive.archived, 1)
+        self.assertIs(self.read(self.b, X)["isArchived"], True)
+        self.assertIs(self.read(c, X)["isArchived"], True)
+        self.assertEqual(self.read(c, X)["title"], "three")
+
+    def test_a_read_only_refusal_still_beats_a_failed_staging(self):
+        # W sorts first, and its open copy in A is writable, so it is staged.
+        w = "0000aaaa-0000-4000-8000-000000000000"
+        self.write(self.a, w, isArchived=False)
+        self.write(self.b, w, isArchived=True)
+        # X would change B, which is read-only, and no read-only copy agrees.
+        self.write(self.a, X, isArchived=True)
+        self.write(self.b, X, isArchived=False)
+        targets = plan_chat_sync(self.config, self.planner()).plan.context.targets
+        engine = TransactionEngine(self.config.state_dir, process_probe=lambda: False)
+
+        with patch.object(archive, "atomic_write_bytes", side_effect=OSError("full")):
+            result = spread_archive_state(
+                self.config.state_dir,
+                targets,
+                engine,
+                read_only_accounts=frozenset({B_ACCOUNT}),
+            )
+
+        self.assertEqual(result, (None, ()))
+        self.assertIs(self.read(self.a, w)["isArchived"], False)
 
     def test_a_patched_copy_is_still_accepted_by_the_chat_sync(self):
         self.write(self.a, X, title="one", isArchived=True)

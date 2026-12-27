@@ -9,6 +9,7 @@ To update, paste the install sentence from the [README](README.md#install) into 
 ### Fixed
 
 - New accounts whose empty session folder is created within five seconds of login now join sync and receive existing chats. Folder creation is compared with the login time; the five-second delay still applies to chat writes, and folders containing chats from before the login stay excluded.
+- The archive pass no longer runs the Mac out of memory. It kept every copy of every chat archived in one account and open in another until it wrote, which reached 44 GB with 1,662 such chats in 27 folders, and the sync never finished. It now handles one chat at a time and keeps only its staged changes, so memory no longer grows with the number of chats. The decisions and the files written are the same as before.
 
 ## [0.9.1] - 2026-11-04
 
