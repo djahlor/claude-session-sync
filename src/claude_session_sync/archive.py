@@ -29,7 +29,7 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -61,17 +61,47 @@ class ArchiveError(RuntimeError):
 
 @dataclass(frozen=True)
 class ArchiveCopy:
+    """What deciding needs from one copy. Its size does not depend on the record."""
+
     folder: str
     path: Path
-    raw: bytes
-    record: Mapping[str, Any]
+    archived: bool
+    # The last use of the chat in an open copy: lastActivityAt or resumedAt.
+    used_ms: int
     saved_ms: int
     # The flag this folder held at the end of the last run, None if never seen.
     known: bool | None
 
-    @property
-    def archived(self) -> bool:
-        return self.record.get("isArchived") is True
+    @classmethod
+    def of(
+        cls,
+        folder: str,
+        path: Path,
+        record: Mapping[str, Any],
+        saved_ms: int,
+        known: bool | None,
+    ) -> ArchiveCopy:
+        archived = record.get("isArchived") is True
+        # decide() goes by an archived copy's save time, never its use.
+        used = 0
+        if not archived:
+            used = max(_ms(record.get("lastActivityAt")), _ms(record.get("resumedAt")))
+        return cls(folder, path, archived, used, saved_ms, known)
+
+
+@dataclass(frozen=True)
+class Decision:
+    """One chat whose copies disagree, with the records as read for the decision.
+
+    Handle one at a time and keep nothing of it but its operations. On
+    26-12-2026 1,662 chats disagreed across 27 folders, and holding every
+    decision's records until the write took 44 GB.
+    """
+
+    winner: ArchiveCopy
+    losers: list[ArchiveCopy]
+    # folder: (bytes, record) of every copy of this chat.
+    read: Mapping[str, tuple[bytes, Mapping[str, Any]]]
 
 
 @dataclass(frozen=True)
@@ -103,9 +133,7 @@ def decide(copies: Sequence[ArchiveCopy]) -> ArchiveCopy | None:
         if copy.archived:
             # Next to a fresh change, a copy that was already archived is old news.
             return copy.saved_ms if not fresh or copy.folder in fresh else -1
-        used = max(
-            _ms(copy.record.get("lastActivityAt")), _ms(copy.record.get("resumedAt"))
-        )
+        used = copy.used_ms
         return max(used, copy.saved_ms) if copy.folder in fresh else used
 
     newest = max(when(copy) for copy in copies)
@@ -223,31 +251,34 @@ class ArchiveSync:
 
     def decisions(
         self, current: Mapping[str, Mapping[str, list]], skip: Iterable[str] = ()
-    ) -> list[tuple[ArchiveCopy, list[ArchiveCopy]]]:
-        """(winner, copies to change) for each chat whose copies disagree."""
+    ) -> Iterator[Decision]:
+        """Each chat whose copies disagree, one at a time, in session order."""
 
         by_session: dict[str, dict[str, int]] = {}
         for key, entries in current.items():
             for session_id, entry in entries.items():
                 by_session.setdefault(session_id, {})[key] = entry[0]
         skipped = set(skip)
-        found = []
         for session_id, held in sorted(by_session.items()):
             if session_id in skipped or len(set(held.values())) < 2:
                 continue
-            copies = self._copies(session_id, held)
-            if copies is None:
+            read = self._copies(session_id, held)
+            if read is None:
                 continue
+            copies = [copy for copy, _raw, _record in read]
             winner = decide(copies)
             if winner is None:
                 continue
             losers = [copy for copy in copies if copy.archived != winner.archived]
-            found.append((winner, losers))
-        return found
+            yield Decision(
+                winner,
+                losers,
+                {copy.folder: (raw, record) for copy, raw, record in read},
+            )
 
     def _copies(
         self, session_id: str, held: Mapping[str, int]
-    ) -> list[ArchiveCopy] | None:
+    ) -> list[tuple[ArchiveCopy, bytes, dict[str, Any]]] | None:
         copies = []
         for key in sorted(held):
             path = Path(self.targets[key].path) / f"local_{session_id}.json"
@@ -266,48 +297,60 @@ class ArchiveSync:
                 return None  # changed since the flags were read
             known = self.ledger.get(key, {}).get(session_id)
             copies.append(
-                ArchiveCopy(
-                    key,
-                    path,
+                (
+                    ArchiveCopy.of(
+                        key,
+                        path,
+                        record,
+                        saved_ms,
+                        None if known is None else bool(known[0]),
+                    ),
                     raw,
                     record,
-                    saved_ms,
-                    None if known is None else bool(known[0]),
                 )
             )
         return copies
 
     def operations(
-        self, decisions: Sequence[tuple[ArchiveCopy, list[ArchiveCopy]]], stage: Path
+        self,
+        decision: Decision,
+        losers: Sequence[ArchiveCopy],
+        stage: Path,
+        first: int = 0,
     ) -> list[Operation]:
-        """Replace steps that carry each winner's archive state, staged under stage."""
+        """Replace steps that give losers the winner's archive state, staged under stage.
+
+        Each is built from the bytes the decision read, so the engine still
+        refuses a copy saved since, and skips one that already holds the change.
+        """
 
         operations: list[Operation] = []
-        for winner, losers in decisions:
-            for loser in losers:
-                record = archive_fields(loser.record, winner.record)
-                content = encode_record(record)
-                session_id = loser.path.name[len("local_") : -len(".json")]
-                if json.loads(content.decode("utf-8")) != record:
-                    raise ArchiveError(f"record did not survive encoding: {loser.path}")
-                copy = fingerprint(session_id, content)
-                if copy.state_hash is None:
-                    raise ArchiveError(f"record would not be accepted: {loser.path}")
-                source = stage / f"{len(operations)}-{loser.path.name}"
-                atomic_write_bytes(source, content)
-                operations.append(
-                    Operation(
-                        "replace",
-                        session_id,
-                        source,
-                        loser.path,
-                        hashlib.sha256(content).hexdigest(),
-                        hashlib.sha256(loser.raw).hexdigest(),
-                        len(content),
-                        "record",
-                        copy.state_hash,
-                    )
+        winner = decision.read[decision.winner.folder][1]
+        for loser in losers:
+            raw, current = decision.read[loser.folder]
+            record = archive_fields(current, winner)
+            content = encode_record(record)
+            session_id = loser.path.name[len("local_") : -len(".json")]
+            if json.loads(content.decode("utf-8")) != record:
+                raise ArchiveError(f"record did not survive encoding: {loser.path}")
+            copy = fingerprint(session_id, content)
+            if copy.state_hash is None:
+                raise ArchiveError(f"record would not be accepted: {loser.path}")
+            source = stage / f"{first + len(operations)}-{loser.path.name}"
+            atomic_write_bytes(source, content)
+            operations.append(
+                Operation(
+                    "replace",
+                    session_id,
+                    source,
+                    loser.path,
+                    hashlib.sha256(content).hexdigest(),
+                    hashlib.sha256(raw).hexdigest(),
+                    len(content),
+                    "record",
+                    copy.state_hash,
                 )
+            )
         return operations
 
     def remember(self, current: Mapping[str, Mapping[str, list]]) -> None:
@@ -348,7 +391,6 @@ def spread_archive_state(
 
     sync = ArchiveSync(state_dir, targets)
     current = sync.flags(scanned)
-    decisions = sync.decisions(current, skip)
     held = read_only_folders(targets, read_only_accounts)
 
     def held_agrees(winner: ArchiveCopy) -> bool:
@@ -358,43 +400,54 @@ def spread_archive_state(
             for key in held
         )
 
-    if any(
-        any(loser.folder in held for loser in losers) and not held_agrees(winner)
-        for winner, losers in decisions
-    ):
-        return None, ()
-    decisions = [
-        (winner, kept)
-        for winner, losers in decisions
-        if (kept := [loser for loser in losers if loser.folder not in held])
-    ]
-    if not decisions:
-        return ArchiveReport(), ()
     stage = Path(state_dir) / STAGE_DIRNAME / uuid.uuid4().hex
-    ensure_private_directory(stage)
+    staged = False
+    operations: list[Operation] = []
+    archiving: set[Path] = set()
+    refused: Exception | None = None
     try:
-        operations = tuple(sync.operations(decisions, stage))
+        # One chat at a time: of each, only its staged operations are kept.
+        for decision in sync.decisions(current, skip):
+            winner, losers = decision.winner, decision.losers
+            if any(loser.folder in held for loser in losers) and not held_agrees(
+                winner
+            ):
+                return None, ()
+            kept = [loser for loser in losers if loser.folder not in held]
+            if not kept or refused is not None:
+                continue
+            try:
+                if not staged:
+                    staged = True
+                    ensure_private_directory(stage)
+                operations += sync.operations(decision, kept, stage, len(operations))
+            except Exception as error:
+                # Raised once every chat has passed the read-only check above,
+                # which came first when every chat was read before staging.
+                refused = error
+                continue
+            if winner.archived:
+                archiving.update(loser.path for loser in kept)
+        if refused is not None:
+            raise refused
+        if not operations:
+            return ArchiveReport(), ()
         label = hashlib.sha256(
             "\n".join(
                 f"archive {op.session_id} {op.destination}" for op in operations
             ).encode("utf-8")
         ).hexdigest()[:12]
         receipt = engine.apply(
-            Plan(operations, (), label, sum(op.size for op in operations))
+            Plan(tuple(operations), (), label, sum(op.size for op in operations))
         )
     finally:
-        shutil.rmtree(str(stage), ignore_errors=True)
-        try:
-            os.rmdir(str(stage.parent))
-        except OSError:
-            pass  # another run's stage, or already gone
+        if staged:
+            shutil.rmtree(str(stage), ignore_errors=True)
+            try:
+                os.rmdir(str(stage.parent))
+            except OSError:
+                pass  # another run's stage, or already gone
     applied = tuple(receipt.applied)
-    archiving = {
-        loser.path
-        for winner, losers in decisions
-        if winner.archived
-        for loser in losers
-    }
     archived = sum(1 for op in applied if op.destination in archiving)
     report = ArchiveReport(
         archived=archived,
@@ -415,11 +468,11 @@ def preview_archive_state(
 
     sync = ArchiveSync(state_dir, targets)
     archived = opened = 0
-    for winner, losers in sync.decisions(sync.flags(scanned), skip):
-        if winner.archived:
-            archived += len(losers)
+    for decision in sync.decisions(sync.flags(scanned), skip):
+        if decision.winner.archived:
+            archived += len(decision.losers)
         else:
-            opened += len(losers)
+            opened += len(decision.losers)
     return ArchiveReport(archived=archived, opened=opened)
 
 
